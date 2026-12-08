@@ -876,8 +876,14 @@ class PnPRetrieval(nn.Module):
                 past_mask   = context_mask[:, :-1][:, drop:].reshape(B, N, S)
                 valid_chunk = past_mask.any(dim=-1)                                # (B, N) bool
                 valid_chunk = valid_chunk | (valid_chunk.sum(dim=1, keepdim=True) < M_set)
+                # Per-FRAME eligibility: a masked frame may neither score its chunk
+                # nor be returned as its representative. Fully-masked chunks keep
+                # their raw scores, so the fallback above still sees finite
+                # values (no -inf set scores / NaN softmax).
+                frame_ok    = past_mask | ~past_mask.any(dim=-1, keepdim=True)    # (B, N, S) bool
             else:
                 valid_chunk = torch.ones(B, N, dtype=torch.bool, device=context_frames.device)
+                frame_ok    = None
 
             # ── One query per (B, goal): same current frame, different action/stride ──
             if self.query_source == "cue":
@@ -1017,6 +1023,8 @@ class PnPRetrieval(nn.Module):
             else:
                 meta = None
                 frame_logits = frame_sims
+            if frame_ok is not None:                                              # masked frames cannot score a chunk
+                frame_logits = frame_logits.masked_fill(~frame_ok.unsqueeze(1), float("-inf"))
             chunk_logits = frame_logits.max(dim=-1).values                        # (B, ng, N) fused chunk relevance
             # ── Rank-partition set selection (no beam, no pairwise diversity) ──
             # Chunks are ranked by fused relevance (invalid chunks → -inf) and
@@ -1087,6 +1095,10 @@ class PnPRetrieval(nn.Module):
                         frame_scores = self.visual_scale * frame_scores + meta_sel
                     else:                                                          # "visual+meta_z"
                         frame_scores = fuse_z(frame_scores, meta_sel)
+                if frame_ok is not None:                                          # never return a masked frame
+                    sel_ok = frame_ok.reshape(B, 1, N * S).expand(B, num_goals, N * S).gather(
+                        2, fidx).reshape(B, num_goals, Ksets, M_set, S)
+                    frame_scores = frame_scores.masked_fill(~sel_ok, float("-inf"))
                 rep_score, rep_idx = frame_scores.max(dim=-1)                     # (B, ng, K, M) each
 
             # Collapse each selected chunk to its representative (max-scoring) frame.
